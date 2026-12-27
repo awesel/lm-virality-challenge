@@ -19,6 +19,7 @@ from challenge.config import (
     state_vol,
     write_json,
 )
+from challenge.parsing import compute_incremental_turn_usage
 
 
 def _yt_get_json(url: str, token: str) -> Dict[str, Any]:
@@ -249,6 +250,49 @@ def fetch_live_subscription_health(now_utc: datetime) -> Dict[str, Dict[str, Any
     return out
 
 
+def _count_turn_tool_calls(inst_key: str, stdout_path: Path) -> int:
+    if not stdout_path.is_file():
+        return 0
+    count = 0
+    try:
+        with stdout_path.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                s = line.strip()
+                if not s.startswith("{"):
+                    continue
+                if inst_key == "claude":
+                    if '"tool_use"' not in s:
+                        continue
+                    try:
+                        ev = json.loads(s)
+                    except ValueError:
+                        continue
+                    if ev.get("type") == "assistant":
+                        msg = ev.get("message") if isinstance(ev.get("message"), dict) else ev
+                        for b in msg.get("content") or []:
+                            if isinstance(b, dict) and b.get("type") == "tool_use":
+                                count += 1
+                else:
+                    if '"item.completed"' not in s:
+                        continue
+                    try:
+                        ev = json.loads(s)
+                    except ValueError:
+                        continue
+                    if ev.get("type") == "item.completed":
+                        item = ev.get("item")
+                        if isinstance(item, dict) and item.get("type") in (
+                            "command_execution",
+                            "mcp_tool_call",
+                            "tool_call",
+                            "file_change",
+                        ):
+                            count += 1
+    except OSError:
+        return 0
+    return count
+
+
 def build_anonymized_public_metrics(state_root: Path = Path("/state")) -> Dict[str, Any]:
     """Build anonymized public time-series JSON for live charts (zero channel names/handles/IDs)."""
     hist_path = state_root / "metrics" / "hourly_snapshots.jsonl"
@@ -274,7 +318,7 @@ def build_anonymized_public_metrics(state_root: Path = Path("/state")) -> Dict[s
 
     days: List[float] = []
     series: Dict[str, Dict[str, List[int]]] = {
-        ck: {"subscribers": [], "views": [], "likes": [], "comments": []}
+        ck: {"subscribers": [], "views": [], "likes": [], "comments": [], "videos": []}
         for ck, *_ in specs
     }
 
@@ -300,6 +344,9 @@ def build_anonymized_public_metrics(state_root: Path = Path("/state")) -> Dict[s
             series[ck]["views"].append(int(views))
             series[ck]["likes"].append(int(c.get("sum_video_likes") or 0))
             series[ck]["comments"].append(int(c.get("sum_video_comments") or 0))
+            vids = c.get("videos")
+            vcount = len(vids) if isinstance(vids, list) else int(c.get("video_count_api") or 0)
+            series[ck]["videos"].append(vcount)
 
     channels = [
         {
@@ -313,7 +360,86 @@ def build_anonymized_public_metrics(state_root: Path = Path("/state")) -> Dict[s
             "views": series[ck]["views"],
             "likes": series[ck]["likes"],
             "comments": series[ck]["comments"],
+            "videos": series[ck]["videos"],
         }
         for ck, mkey, mlabel, num, color in specs
     ]
-    return {"days": days, "channels": channels}
+
+    # Build per-model cumulative agent metrics evaluated at each day timestamp
+    runs_dir = state_root / "runs"
+    transcripts_dir = state_root / "transcripts"
+    model_defs = [
+        ("claude", "Claude Opus 5.6", "#c94a12"),
+        ("gpt", "GPT 6.3 Astra", "#146b3a"),
+    ]
+    models: List[Dict[str, Any]] = []
+    for inst_key, mlabel, mcolor in model_defs:
+        raw_runs: List[Dict[str, Any]] = []
+        if runs_dir.is_dir():
+            for rp in sorted(runs_dir.glob(f"{inst_key}_turn_*.json")):
+                try:
+                    raw_runs.append(json.loads(rp.read_text(encoding="utf-8")))
+                except Exception:
+                    continue
+        raw_runs.sort(key=lambda r: int(r.get("turn") or 0))
+        inc_usage = compute_incremental_turn_usage(inst_key, raw_runs)
+
+        turn_events: List[Dict[str, Any]] = []
+        for run, inc in zip(raw_runs, inc_usage):
+            tnum = int(run.get("turn") or 0)
+            ts_fin = run.get("finished_at") or run.get("started_at")
+            ev_day = float(run.get("day_float") or 0.0)
+            if ts_fin:
+                try:
+                    dt = datetime.fromisoformat(str(ts_fin).replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    ev_day = max(0.0, (dt.astimezone(PT_TZ) - START_AT_PT).total_seconds() / 86400.0)
+                except ValueError:
+                    pass
+            tcalls = _count_turn_tool_calls(inst_key, transcripts_dir / inst_key / f"turn_{tnum:03d}_stdout.log")
+            tok_in = inc["in"] + inc["cached"] + inc["cw"] if inst_key == "claude" else inc["in"]
+            turn_events.append({
+                "day": ev_day,
+                "tool_calls": tcalls,
+                "tokens_in": int(tok_in),
+                "tokens_out": int(inc["out"]),
+                "cost_usd": float(inc["usd"]),
+            })
+        turn_events.sort(key=lambda e: e["day"])
+
+        awakenings_s: List[int] = []
+        tool_calls_s: List[int] = []
+        tokens_in_s: List[int] = []
+        tokens_out_s: List[int] = []
+        cost_usd_s: List[float] = []
+        for d in days:
+            aw = tc = ti = to = 0
+            cu = 0.0
+            for ev in turn_events:
+                if ev["day"] <= d + 1e-6:
+                    aw += 1
+                    tc += ev["tool_calls"]
+                    ti += ev["tokens_in"]
+                    to += ev["tokens_out"]
+                    cu += ev["cost_usd"]
+            awakenings_s.append(aw)
+            tool_calls_s.append(tc)
+            tokens_in_s.append(ti)
+            tokens_out_s.append(to)
+            cost_usd_s.append(round(cu, 2))
+
+        models.append({
+            "id": inst_key,
+            "model_key": inst_key,
+            "model": mlabel,
+            "label": mlabel,
+            "color": mcolor,
+            "awakenings": awakenings_s,
+            "tool_calls": tool_calls_s,
+            "tokens_in": tokens_in_s,
+            "tokens_out": tokens_out_s,
+            "cost_usd": cost_usd_s,
+        })
+
+    return {"days": days, "channels": channels, "models": models}
