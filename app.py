@@ -23,7 +23,7 @@ from challenge.config import (
 from challenge.digest import run_daily_health_digest
 from challenge.gpu import build_gpu_api, execute_gpu_job
 from challenge.images import GPU_API_IMAGE, GPU_WORKER_IMAGE, ORCHESTRATOR_IMAGE
-from challenge.metrics import snapshot_all_channels_metrics
+from challenge.metrics import build_anonymized_public_metrics, snapshot_all_channels_metrics
 from challenge.runner import execute_instance_turn, run_launch_turn_zero, run_scheduler_tick
 
 
@@ -60,6 +60,18 @@ def gpu_api():
 )
 def run_instance_turn(instance_key: str, turn: int, force: bool = False) -> Dict[str, Any]:
     return execute_instance_turn(instance_key, turn, force=force, gpu_api_fn=gpu_api)
+
+
+@app.function(
+    image=GPU_API_IMAGE,
+    volumes={"/state": state_vol},
+    timeout=60,
+)
+@modal.fastapi_endpoint(method="GET")
+def public_metrics() -> Dict[str, Any]:
+    """Read-only anonymized hourly metrics feed for live charts."""
+    state_vol.reload()
+    return build_anonymized_public_metrics()
 
 
 @app.function(

@@ -246,3 +246,73 @@ def fetch_live_subscription_health(now_utc: datetime) -> Dict[str, Dict[str, Any
         out["claude"] = {"available": False, "error": str(exc)[:140]}
 
     return out
+
+
+def build_anonymized_public_metrics(state_root: Path = Path("/state")) -> Dict[str, Any]:
+    """Build anonymized public time-series JSON for live charts (zero channel names/handles/IDs)."""
+    hist_path = state_root / "metrics" / "hourly_snapshots.jsonl"
+    snaps: List[Dict[str, Any]] = []
+    if hist_path.exists():
+        for line in hist_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                snaps.append(json.loads(line))
+            except ValueError:
+                continue
+
+    specs = [
+        ("claude_3", "claude", "Claude Opus 5.6", 1, "#c94a12"),
+        ("claude_2", "claude", "Claude Opus 5.6", 2, "#ec7f2d"),
+        ("claude_1", "claude", "Claude Opus 5.6", 3, "#f6ba7a"),
+        ("gpt_3",    "gpt",    "GPT 6.3 Astra",   1, "#146b3a"),
+        ("gpt_1",    "gpt",    "GPT 6.3 Astra",   2, "#2da862"),
+        ("gpt_2",    "gpt",    "GPT 6.3 Astra",   3, "#7cd49c"),
+    ]
+
+    days: List[float] = []
+    series: Dict[str, Dict[str, List[int]]] = {
+        ck: {"subscribers": [], "views": [], "likes": [], "comments": []}
+        for ck, *_ in specs
+    }
+
+    for s in snaps:
+        ts_str = s.get("ts_pt") or s.get("ts_utc")
+        day_f = s.get("day_float")
+        if ts_str:
+            try:
+                dt = datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=PT_TZ)
+                day_f = max(0.0, (dt.astimezone(PT_TZ) - START_AT_PT).total_seconds() / 86400.0)
+            except ValueError:
+                pass
+        days.append(round(float(day_f or 0.0), 4))
+        ch_map = s.get("channels") or {}
+        for ck, *_ in specs:
+            c = ch_map.get(ck) or {}
+            series[ck]["subscribers"].append(int(c.get("subscribers") or 0))
+            views = c.get("sum_video_views")
+            if views is None:
+                views = c.get("channel_views") or 0
+            series[ck]["views"].append(int(views))
+            series[ck]["likes"].append(int(c.get("sum_video_likes") or 0))
+            series[ck]["comments"].append(int(c.get("sum_video_comments") or 0))
+
+    channels = [
+        {
+            "id": f"{mkey}_{num}",
+            "model_key": mkey,
+            "model": mlabel,
+            "num": num,
+            "label": f"{mlabel} ({num})",
+            "color": color,
+            "subscribers": series[ck]["subscribers"],
+            "views": series[ck]["views"],
+            "likes": series[ck]["likes"],
+            "comments": series[ck]["comments"],
+        }
+        for ck, mkey, mlabel, num, color in specs
+    ]
+    return {"days": days, "channels": channels}
