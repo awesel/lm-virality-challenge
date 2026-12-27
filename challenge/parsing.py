@@ -258,10 +258,10 @@ def parse_agent_stdout(inst_key: str, stdout: str) -> Dict[str, Any]:
                 u = ev.get("usage")
                 if isinstance(u, dict):
                     has_result_usage = True
-                    res_in = int(u.get("input_tokens") or 0)
-                    res_out = int(u.get("output_tokens") or 0)
-                    res_cached = int(u.get("cache_read_input_tokens") or 0)
-                    res_cw = int(u.get("cache_creation_input_tokens") or 0)
+                    res_in += int(u.get("input_tokens") or 0)
+                    res_out += int(u.get("output_tokens") or 0)
+                    res_cached += int(u.get("cache_read_input_tokens") or 0)
+                    res_cw += int(u.get("cache_creation_input_tokens") or 0)
         else:
             if ev_type == "item.completed":
                 item = ev.get("item")

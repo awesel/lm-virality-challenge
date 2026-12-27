@@ -250,6 +250,43 @@ def fetch_live_subscription_health(now_utc: datetime) -> Dict[str, Dict[str, Any
     return out
 
 
+def _parse_claude_turn_tokens(stdout_path: Path) -> Optional[tuple[int, int]]:
+    """Sum input and output tokens across all Claude Code `result` events in a turn log.
+
+    Turns with a follow-up nudge (e.g. schedule-next reminder) emit multiple `result`
+    events; summing them avoids dropping the main session's tokens.
+    """
+    if not stdout_path.is_file():
+        return None
+    tot_in = 0
+    tot_out = 0
+    found = False
+    try:
+        with stdout_path.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if '"result"' not in line:
+                    continue
+                s = line.strip()
+                if not s.startswith("{"):
+                    continue
+                try:
+                    ev = json.loads(s)
+                except ValueError:
+                    continue
+                if ev.get("type") == "result" and isinstance(ev.get("usage"), dict):
+                    u = ev["usage"]
+                    found = True
+                    tot_in += (
+                        int(u.get("input_tokens") or 0)
+                        + int(u.get("cache_read_input_tokens") or 0)
+                        + int(u.get("cache_creation_input_tokens") or 0)
+                    )
+                    tot_out += int(u.get("output_tokens") or 0)
+    except OSError:
+        return None
+    return (tot_in, tot_out) if found else None
+
+
 def _count_turn_tool_calls(inst_key: str, stdout_path: Path) -> int:
     if not stdout_path.is_file():
         return 0
@@ -397,13 +434,23 @@ def build_anonymized_public_metrics(state_root: Path = Path("/state")) -> Dict[s
                     ev_day = max(0.0, (dt.astimezone(PT_TZ) - START_AT_PT).total_seconds() / 86400.0)
                 except ValueError:
                     pass
-            tcalls = _count_turn_tool_calls(inst_key, transcripts_dir / inst_key / f"turn_{tnum:03d}_stdout.log")
-            tok_in = inc["in"] + inc["cached"] + inc["cw"] if inst_key == "claude" else inc["in"]
+            stdout_p = transcripts_dir / inst_key / f"turn_{tnum:03d}_stdout.log"
+            tcalls = _count_turn_tool_calls(inst_key, stdout_p)
+            if inst_key == "claude":
+                parsed_tok = _parse_claude_turn_tokens(stdout_p)
+                if parsed_tok is not None:
+                    tok_in, tok_out = parsed_tok
+                else:
+                    tok_in = inc["in"] + inc["cached"] + inc["cw"]
+                    tok_out = int(inc["out"])
+            else:
+                tok_in = inc["in"]
+                tok_out = int(inc["out"])
             turn_events.append({
                 "day": ev_day,
                 "tool_calls": tcalls,
                 "tokens_in": int(tok_in),
-                "tokens_out": int(inc["out"]),
+                "tokens_out": int(tok_out),
                 "cost_usd": float(inc["usd"]),
             })
         turn_events.sort(key=lambda e: e["day"])
