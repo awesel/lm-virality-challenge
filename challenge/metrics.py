@@ -8,12 +8,13 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from challenge.config import (
     ALL_CHANNEL_KEYS,
     INSTANCES,
     PT_TZ,
+    START_AT_PT,
     challenge_day_float,
     state_vol,
     write_json,
