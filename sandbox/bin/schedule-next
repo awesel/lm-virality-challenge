@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Schedule your next wakeup turn (min 1h cooldown, max 72h sleep)."""
+import argparse
+import json
+import os
+import re
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+PT_TZ = ZoneInfo("America/Los_Angeles")
+MIN_COOLDOWN_S = 3600
+MAX_SLEEP_S = 72 * 3600
+SCHEDULE_FILE = Path(os.environ.get("SCHEDULE_NEXT_FILE", "/workspace/.next_wakeup.json"))
+
+UNIT_SECONDS = {
+    "m": 60.0,
+    "min": 60.0,
+    "mins": 60.0,
+    "minute": 60.0,
+    "minutes": 60.0,
+    "h": 3600.0,
+    "hr": 3600.0,
+    "hrs": 3600.0,
+    "hour": 3600.0,
+    "hours": 3600.0,
+    "d": 86400.0,
+    "day": 86400.0,
+    "days": 86400.0,
+}
+TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(minutes|minute|mins|min|hours|hour|hrs|hr|days|day|m|h|d)", re.IGNORECASE)
+
+
+def parse_duration_seconds(spec: str) -> float:
+    cleaned = spec.strip()
+    if not cleaned:
+        raise ValueError("Empty duration")
+    pos = 0
+    total = 0.0
+    matched_any = False
+    for m in TOKEN_RE.finditer(cleaned):
+        if cleaned[pos:m.start()].strip():
+            raise ValueError(f"Invalid duration syntax: {spec!r}")
+        val = float(m.group(1))
+        unit = m.group(2).lower()
+        total += val * UNIT_SECONDS[unit]
+        pos = m.end()
+        matched_any = True
+    if not matched_any or cleaned[pos:].strip():
+        raise ValueError(f"Invalid duration syntax: {spec!r}. Examples: 90m, 1.5h, 8h, 1d, 1h30m")
+    return total
+
+
+def parse_at_utc(iso_str: str) -> datetime:
+    s = iso_str.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=PT_TZ)
+    return dt.astimezone(timezone.utc)
+
+
+def main():
+    p = argparse.ArgumentParser(
+        prog="schedule-next",
+        description="Schedule your next wakeup turn (enforces 1h minimum cooldown, 72h maximum sleep).",
+    )
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--in", dest="in_dur", help="Relative duration until next wakeup, e.g. 4h, 1.5h, 90m, 1d")
+    g.add_argument("--at", dest="at_iso", help="ISO-8601 timestamp (naive defaults to America/Los_Angeles), e.g. 2026-12-27T09:00:00-08:00")
+    g.add_argument("--show", action="store_true", help="Show the currently scheduled next wakeup")
+    p.add_argument("--reason", default="", help="Short note to your future self explaining why you chose this wakeup time")
+    args = p.parse_args()
+
+    if args.show:
+        if not SCHEDULE_FILE.exists():
+            print(json.dumps({"scheduled": False, "path": str(SCHEDULE_FILE)}, indent=2))
+            return
+        data = json.loads(SCHEDULE_FILE.read_text(encoding="utf-8"))
+        try:
+            nxt = datetime.fromisoformat(data["next_wakeup_utc"])
+            delta_h = (nxt - datetime.now(timezone.utc)).total_seconds() / 3600.0
+            data["hours_from_now"] = round(delta_h, 2)
+        except Exception:
+            pass
+        print(json.dumps(data, indent=2))
+        return
+
+    now_utc = datetime.now(timezone.utc)
+    if args.in_dur is not None:
+        try:
+            delta_s = parse_duration_seconds(args.in_dur)
+        except ValueError as e:
+            print(json.dumps({"error": str(e)}), file=sys.stderr)
+            sys.exit(2)
+        target_utc = now_utc + timedelta(seconds=delta_s)
+    else:
+        try:
+            target_utc = parse_at_utc(args.at_iso)
+        except ValueError as e:
+            print(json.dumps({"error": f"Invalid --at timestamp: {e}"}), file=sys.stderr)
+            sys.exit(2)
+        delta_s = (target_utc - now_utc).total_seconds()
+
+    clamped = None
+    if delta_s < MIN_COOLDOWN_S:
+        clamped = "min_1h"
+        delta_s = MIN_COOLDOWN_S
+        target_utc = now_utc + timedelta(seconds=MIN_COOLDOWN_S)
+        print("[schedule-next] Clamped wakeup to 1h minimum cooldown.", file=sys.stderr)
+    elif delta_s > MAX_SLEEP_S:
+        clamped = "max_72h"
+        delta_s = MAX_SLEEP_S
+        target_utc = now_utc + timedelta(seconds=MAX_SLEEP_S)
+        print("[schedule-next] Clamped wakeup to 72h maximum sleep.", file=sys.stderr)
+
+    record = {
+        "next_wakeup_utc": target_utc.isoformat(),
+        "next_wakeup_pt": target_utc.astimezone(PT_TZ).isoformat(),
+        "scheduled_at_utc": now_utc.isoformat(),
+        "scheduled_at_pt": now_utc.astimezone(PT_TZ).isoformat(),
+        "sleep_hours": round(delta_s / 3600.0, 2),
+        "reason": args.reason.strip(),
+        "clamped": clamped,
+    }
+    SCHEDULE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SCHEDULE_FILE.with_suffix(SCHEDULE_FILE.suffix + ".tmp")
+    tmp.write_text(json.dumps(record, indent=2), encoding="utf-8")
+    os.replace(tmp, SCHEDULE_FILE)
+    print(json.dumps(record, indent=2))
+
+
+if __name__ == "__main__":
+    main()

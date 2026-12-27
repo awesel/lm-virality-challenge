@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>LM Virality v2 — Live Stats & Transcripts</title>
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+
+<div id="global-bar">
+  <div class="brand-nav">
+    <div class="brand-title">Month 2 Live Dashboard</div>
+    <div class="nav-tabs">
+      <button class="nav-tab active" id="nav-stats" data-tab="stats">Stats Dashboard</button>
+      <button class="nav-tab" id="nav-transcripts" data-tab="transcripts">Transcripts</button>
+    </div>
+  </div>
+  <div id="global-controls">
+    <button class="ctrl-btn primary" id="btn-sync">↻ Sync from Modal</button>
+    <label><input type="checkbox" id="chk-auto"> Auto-sync (30s)</label>
+    <span id="sync-status"></span>
+  </div>
+</div>
+
+<div id="workspace">
+  <!-- STATS DASHBOARD TAB -->
+  <div id="stats-view">
+    <div class="dash-wrap" id="stats-root">
+      <div id="loading">Loading live stats…</div>
+    </div>
+  </div>
+
+  <!-- TRANSCRIPTS TAB -->
+  <div id="transcripts-view" class="hidden">
+    <div id="sidebar">
+      <div id="sidebar-head">
+        <div class="ch-tabs" id="ch-tabs"></div>
+        <div id="inst-summary">Loading…</div>
+        <input id="search-box" type="search" placeholder="Search transcripts… (Enter)">
+      </div>
+      <div id="turn-list"></div>
+    </div>
+    <div id="main">
+      <div id="topbar">
+        <div id="view-title">Loading…</div>
+        <div id="controls">
+          <label><input type="checkbox" id="chk-thinking" checked> Thinking</label>
+          <label><input type="checkbox" id="chk-tools" checked> Tools</label>
+          <button class="ctrl-btn" id="btn-bottom">↓ Latest</button>
+          <button class="ctrl-btn" id="btn-expand">Expand all</button>
+          <button class="ctrl-btn" id="btn-collapse">Collapse all</button>
+        </div>
+      </div>
+      <div id="content">
+        <div class="reader-wrap" id="reader">
+          <div id="loading">Loading transcript index…</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="chart-tip" id="chart-tip"></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

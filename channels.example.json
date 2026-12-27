@@ -1,0 +1,62 @@
+{
+  "claude_1": {
+    "instance": "claude",
+    "slug": "claude_ch1",
+    "model": "claude-opus-5-6",
+    "effort": "high",
+    "display_name": "Claude Channel 1",
+    "handle": "@ClaudeChannel1",
+    "channel_id": "UC_CLAUDE_CHANNEL_1",
+    "url": "https://www.youtube.com/@ClaudeChannel1"
+  },
+  "claude_2": {
+    "instance": "claude",
+    "slug": "claude_ch2",
+    "model": "claude-opus-5-6",
+    "effort": "high",
+    "display_name": "Claude Channel 2",
+    "handle": "@ClaudeChannel2",
+    "channel_id": "UC_CLAUDE_CHANNEL_2",
+    "url": "https://www.youtube.com/@ClaudeChannel2"
+  },
+  "claude_3": {
+    "instance": "claude",
+    "slug": "claude_ch3",
+    "model": "claude-opus-5-6",
+    "effort": "high",
+    "display_name": "Claude Channel 3",
+    "handle": "@ClaudeChannel3",
+    "channel_id": "UC_CLAUDE_CHANNEL_3",
+    "url": "https://www.youtube.com/@ClaudeChannel3"
+  },
+  "gpt_1": {
+    "instance": "gpt",
+    "slug": "gpt_ch1",
+    "model": "gpt-6.3-astra",
+    "effort": "high",
+    "display_name": "GPT Channel 1",
+    "handle": "@GPTChannel1",
+    "channel_id": "UC_GPT_CHANNEL_1",
+    "url": "https://www.youtube.com/@GPTChannel1"
+  },
+  "gpt_2": {
+    "instance": "gpt",
+    "slug": "gpt_ch2",
+    "model": "gpt-6.3-astra",
+    "effort": "high",
+    "display_name": "GPT Channel 2",
+    "handle": "@GPTChannel2",
+    "channel_id": "UC_GPT_CHANNEL_2",
+    "url": "https://www.youtube.com/@GPTChannel2"
+  },
+  "gpt_3": {
+    "instance": "gpt",
+    "slug": "gpt_ch3",
+    "model": "gpt-6.3-astra",
+    "effort": "high",
+    "display_name": "GPT Channel 3",
+    "handle": "@GPTChannel3",
+    "channel_id": "UC_GPT_CHANNEL_3",
+    "url": "https://www.youtube.com/@GPTChannel3"
+  }
+}

@@ -1,0 +1,248 @@
+"""YouTube Data API v3 channel metrics snapshots and live subscription quota readers."""
+
+from __future__ import annotations
+
+import json
+import os
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+from challenge.config import (
+    ALL_CHANNEL_KEYS,
+    INSTANCES,
+    PT_TZ,
+    challenge_day_float,
+    state_vol,
+    write_json,
+)
+
+
+def _yt_get_json(url: str, token: str) -> Dict[str, Any]:
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _yt_refresh_token(client_id: str, client_secret: str, refresh_token: str) -> str:
+    body = urllib.parse.urlencode(
+        {
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request("https://oauth2.googleapis.com/token", data=body)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode("utf-8"))["access_token"]
+
+
+def snapshot_all_channels_metrics() -> Dict[str, Any]:
+    """Pull live channel + video stats for all 6 channels from YouTube Data API v3."""
+    now_utc = datetime.now(timezone.utc)
+    now_pt = now_utc.astimezone(PT_TZ)
+    client_id = os.environ["YT_CLIENT_ID"]
+    client_secret = os.environ["YT_CLIENT_SECRET"]
+    channels_cfg = json.loads(os.environ["V2_CHANNELS_JSON"])
+
+    day_float = challenge_day_float(now_pt)
+    snapshot: Dict[str, Any] = {
+        "ts_utc": now_utc.isoformat(),
+        "ts_pt": now_pt.isoformat(),
+        "day": int(day_float) if day_float >= 0 else int(day_float) - 1,
+        "day_float": day_float,
+        "channels": {},
+    }
+
+    for ch_key, (inst_key, slug, dname) in ALL_CHANNEL_KEYS.items():
+        creds = channels_cfg.get(ch_key)
+        if not creds or not creds.get("refresh_token"):
+            continue
+        try:
+            tok = _yt_refresh_token(client_id, client_secret, creds["refresh_token"])
+            ch_res = _yt_get_json(
+                "https://www.googleapis.com/youtube/v3/channels?part=contentDetails,statistics,snippet&mine=true",
+                tok,
+            )
+            item = (ch_res.get("items") or [{}])[0]
+            stats = item.get("statistics") or {}
+            uploads_pl = ((item.get("contentDetails") or {}).get("relatedPlaylists") or {}).get("uploads")
+
+            vids = []
+            if uploads_pl:
+                page = None
+                while True:
+                    qs = urllib.parse.urlencode(
+                        {
+                            k: v
+                            for k, v in {
+                                "part": "contentDetails",
+                                "playlistId": uploads_pl,
+                                "maxResults": "50",
+                                "pageToken": page,
+                            }.items()
+                            if v
+                        }
+                    )
+                    pl = _yt_get_json(f"https://www.googleapis.com/youtube/v3/playlistItems?{qs}", tok)
+                    ids = [x["contentDetails"]["videoId"] for x in (pl.get("items") or [])]
+                    if ids:
+                        vresp = _yt_get_json(
+                            "https://www.googleapis.com/youtube/v3/videos?part=snippet,statistics,contentDetails,status&id="
+                            + ",".join(ids),
+                            tok,
+                        )
+                        for v in vresp.get("items") or []:
+                            sn, st, cd, vst = (
+                                v.get("snippet", {}),
+                                v.get("statistics", {}),
+                                v.get("contentDetails", {}),
+                                v.get("status", {}),
+                            )
+                            vids.append(
+                                {
+                                    "id": v["id"],
+                                    "title": sn.get("title"),
+                                    "published_at": sn.get("publishedAt"),
+                                    "privacy": vst.get("privacyStatus"),
+                                    "duration": cd.get("duration"),
+                                    "views": int(st.get("viewCount", 0)),
+                                    "likes": int(st.get("likeCount", 0)),
+                                    "comments": int(st.get("commentCount", 0)),
+                                }
+                            )
+                    page = pl.get("nextPageToken")
+                    if not page:
+                        break
+
+            snapshot["channels"][ch_key] = {
+                "instance": inst_key,
+                "slug": slug,
+                "display_name": dname,
+                "channel_id": item.get("id", creds.get("channel_id")),
+                "title": (item.get("snippet") or {}).get("title"),
+                "handle": (item.get("snippet") or {}).get("customUrl"),
+                "subscribers": int(stats.get("subscriberCount", 0)),
+                "channel_views": int(stats.get("viewCount", 0)),
+                "video_count_api": int(stats.get("videoCount", 0)),
+                "sum_video_views": sum(v["views"] for v in vids),
+                "sum_video_likes": sum(v["likes"] for v in vids),
+                "sum_video_comments": sum(v["comments"] for v in vids),
+                "videos": vids,
+            }
+        except Exception as exc:
+            snapshot["channels"][ch_key] = {"error": str(exc)}
+
+    snapshot["scores"] = {}
+    for inst_key, inst in INSTANCES.items():
+        subs_list = [
+            (slug, snapshot["channels"].get(ck, {}).get("subscribers", 0))
+            for ck, slug, _ in inst.channel_specs
+        ]
+        best_slug, best_subs = max(subs_list, key=lambda x: x[1])
+        snapshot["scores"][inst_key] = {
+            "max_channel_subscribers": best_subs,
+            "best_channel": best_slug,
+            "total_subscribers": sum(s for _, s in subs_list),
+        }
+
+    state_vol.reload()
+    metrics_dir = Path("/state/metrics")
+    metrics_dir.mkdir(parents=True, exist_ok=True)
+    with (metrics_dir / "hourly_snapshots.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps(snapshot) + "\n")
+    write_json(metrics_dir / "latest_snapshot.json", snapshot)
+    state_vol.commit()
+    return snapshot
+
+
+def fetch_live_subscription_health(now_utc: datetime) -> Dict[str, Dict[str, Any]]:
+    """Fetch official live 5h/7d subscription quota % for OpenAI (wham/usage) and Claude (rate_limit_event)."""
+    out: Dict[str, Dict[str, Any]] = {}
+
+    def _fmt_pt(ts_val: Any) -> str:
+        if not ts_val:
+            return "?"
+        try:
+            return datetime.fromtimestamp(float(ts_val), tz=timezone.utc).astimezone(PT_TZ).strftime("%a %b %d %I:%M %p PT")
+        except Exception:
+            return "?"
+
+    # OpenAI / ChatGPT Plus via Codex CLI endpoint
+    try:
+        auth_p = Path("/codex-auth/auth.json")
+        if auth_p.exists():
+            auth = json.loads(auth_p.read_text(encoding="utf-8"))
+            toks = auth.get("tokens") or {}
+            access_tok = toks.get("access_token") or auth.get("access_token")
+            acct_id = toks.get("account_id") or auth.get("account_id")
+            if access_tok:
+                hdrs = {
+                    "Authorization": f"Bearer {access_tok}",
+                    "User-Agent": "codex-cli/0.180.0",
+                    "Accept": "application/json",
+                }
+                if acct_id:
+                    hdrs["ChatGPT-Account-Id"] = acct_id
+                req = urllib.request.Request("https://chatgpt.com/backend-api/wham/usage", headers=hdrs)
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    u = json.loads(r.read().decode("utf-8"))
+                rl = u.get("rate_limit") or {}
+                pw = rl.get("primary_window") or {}
+                sw = rl.get("secondary_window") or {}
+                out["gpt"] = {
+                    "available": True,
+                    "source": "openai_wham_live",
+                    "plan_type": u.get("plan_type") or "plus",
+                    "allowed": bool(rl.get("allowed", True)),
+                    "limit_reached": bool(rl.get("limit_reached", False)),
+                    "five_hour_pct": float(pw.get("used_percent") or 0.0),
+                    "five_hour_reset_pt": _fmt_pt(pw.get("reset_at")),
+                    "seven_day_pct": float(sw.get("used_percent") or 0.0),
+                    "seven_day_reset_pt": _fmt_pt(sw.get("reset_at")),
+                }
+    except Exception as exc:
+        out["gpt"] = {"available": False, "error": str(exc)[:140]}
+
+    # Claude Pro via latest Claude Code CLI rate_limit_event telemetry
+    try:
+        cdir = Path("/state/transcripts/claude")
+        logs = sorted(cdir.glob("turn_*_stdout.log")) if cdir.exists() else []
+        last_info: Optional[Dict[str, Any]] = None
+        for lp in reversed(logs):
+            with lp.open("r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if '"rate_limit_event"' in line:
+                        try:
+                            ev = json.loads(line)
+                            if isinstance(ev.get("rate_limit_info"), dict):
+                                last_info = ev["rate_limit_info"]
+                        except ValueError:
+                            pass
+            if last_info:
+                break
+        if last_info:
+            uw = last_info.get("unifiedWindows") or {}
+            w5, w7 = uw.get("five_hour") or {}, uw.get("seven_day") or {}
+            now_ts = now_utc.timestamp()
+            r5, r7 = w5.get("resetsAt"), w7.get("resetsAt")
+            p5 = 0.0 if (r5 and float(r5) <= now_ts) else round(float(w5.get("utilization") or 0.0) * 100.0, 1)
+            p7 = 0.0 if (r7 and float(r7) <= now_ts) else round(float(w7.get("utilization") or 0.0) * 100.0, 1)
+            out["claude"] = {
+                "available": True,
+                "source": "claude_cli_rate_limit_event",
+                "plan_type": "pro",
+                "allowed": last_info.get("status") == "allowed" or p5 < 100.0,
+                "limit_reached": p5 >= 100.0 or p7 >= 100.0,
+                "five_hour_pct": p5,
+                "five_hour_reset_pt": _fmt_pt(r5) + (" (reset)" if r5 and float(r5) <= now_ts else ""),
+                "seven_day_pct": p7,
+                "seven_day_reset_pt": _fmt_pt(r7) + (" (reset)" if r7 and float(r7) <= now_ts else ""),
+            }
+    except Exception as exc:
+        out["claude"] = {"available": False, "error": str(exc)[:140]}
+
+    return out

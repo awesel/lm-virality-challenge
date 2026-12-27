@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Submit, inspect, list, cancel, wait for, or download on-demand NVIDIA L4 GPU jobs (Blender 4.2 LTS CUDA/OptiX + PyTorch CUDA)."""
+import argparse
+import io
+import json
+import os
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+
+
+def _require_env():
+    base = os.environ.get("GPU_WORKER_BASE_URL", "").strip().rstrip("/")
+    tok = os.environ.get("GPU_JOB_TOKEN", "").strip()
+    if not base or not tok:
+        print(
+            json.dumps({"error": "GPU worker not configured (missing GPU_WORKER_BASE_URL or GPU_JOB_TOKEN)"}),
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return base, tok
+
+
+def _req_json(url, token, method="GET", data=None, content_type=None, timeout=180):
+    headers = {"X-GPU-Token": token}
+    if content_type:
+        headers["Content-Type"] = content_type
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", errors="replace")
+            return json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        print(json.dumps({"error": f"HTTP {e.code}", "url": url, "body": body}), file=sys.stderr)
+        sys.exit(1)
+
+
+def _build_multipart(fields, file_field, filename, file_bytes):
+    boundary = f"----GpuRenderBoundary{uuid.uuid4().hex}"
+    buf = io.BytesIO()
+    for name, val in fields.items():
+        buf.write(f"--{boundary}\r\n".encode("utf-8"))
+        buf.write(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("utf-8"))
+        buf.write(str(val).encode("utf-8"))
+        buf.write(b"\r\n")
+    buf.write(f"--{boundary}\r\n".encode("utf-8"))
+    buf.write(
+        f'Content-Disposition: form-data; name="{file_field}"; filename="{filename}"\r\n'
+        f"Content-Type: application/gzip\r\n\r\n".encode("utf-8")
+    )
+    buf.write(file_bytes)
+    buf.write(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    return f"multipart/form-data; boundary={boundary}", buf.getvalue()
+
+
+def _pack_dir(src_dir: Path) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for item in sorted(src_dir.iterdir()):
+            if item.name == ".git":
+                continue
+            tf.add(item, arcname=item.name)
+    return buf.getvalue()
+
+
+def _download_and_extract(url: str, token: str, out_dir: Path, timeout: int = 300) -> int:
+    req = urllib.request.Request(url, headers={"X-GPU-Token": token}, method="GET")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r, tmp_path.open("wb") as f:
+            while True:
+                chunk = r.read(1024 * 256)
+                if not chunk:
+                    break
+                f.write(chunk)
+        n_files = 0
+        with tarfile.open(tmp_path, mode="r:gz") as tf:
+            members = tf.getmembers()
+            n_files = sum(1 for m in members if m.isfile())
+            try:
+                tf.extractall(path=out_dir, filter="data")
+            except TypeError:
+                tf.extractall(path=out_dir)
+        return n_files
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _wait_for_job(base: str, token: str, job_id: str, timeout: int) -> dict:
+    deadline = time.monotonic() + max(10, timeout)
+    last_state = None
+    consecutive_errors = 0
+
+    while time.monotonic() < deadline:
+        try:
+            st = _req_json(f"{base}/jobs/{job_id}", token, method="GET", timeout=60)
+            consecutive_errors = 0
+        except SystemExit:
+            consecutive_errors += 1
+            if consecutive_errors >= 5:
+                raise
+            time.sleep(3)
+            continue
+        except Exception as exc:
+            consecutive_errors += 1
+            if consecutive_errors >= 5:
+                print(f"[gpu-render] Polling failed: {exc}", file=sys.stderr)
+                sys.exit(1)
+            time.sleep(3)
+            continue
+
+        cur = st.get("status")
+        if cur != last_state:
+            print(f"[gpu-render] Job {job_id} status: {cur}", file=sys.stderr, flush=True)
+            last_state = cur
+        if cur in ("completed", "failed", "cancelled"):
+            return st
+        time.sleep(3)
+
+    print(f"[gpu-render] Timed out after {timeout}s waiting for job {job_id}", file=sys.stderr)
+    sys.exit(124)
+
+
+def _finalize_job(base: str, token: str, job_id: str, status_obj: dict, out_dir: str) -> None:
+    remote_out = status_obj.get("stdout") or ""
+    remote_err = status_obj.get("stderr") or ""
+    if remote_out:
+        sys.stdout.write(remote_out)
+        if not remote_out.endswith("\n"):
+            sys.stdout.write("\n")
+        sys.stdout.flush()
+    if remote_err:
+        sys.stderr.write(remote_err)
+        if not remote_err.endswith("\n"):
+            sys.stderr.write("\n")
+        sys.stderr.flush()
+
+    if status_obj.get("has_output"):
+        out_path = Path(out_dir)
+        extracted = _download_and_extract(f"{base}/jobs/{job_id}/output", token, out_path)
+        print(f"[gpu-render] Extracted {extracted} file(s) into {out_path}", file=sys.stderr, flush=True)
+
+    gpu_s = status_obj.get("gpu_seconds", 0)
+    rem_s = status_obj.get("remaining_today_seconds")
+    rem_str = f"{rem_s / 60:.1f} min" if isinstance(rem_s, (int, float)) else "?"
+    status_val = status_obj.get("status")
+    default_rc = 0 if status_val == "completed" else (130 if status_val == "cancelled" else 1)
+    raw_rc = status_obj.get("exit_code")
+    exit_code = int(raw_rc) if raw_rc is not None else default_rc
+    print(
+        f"[gpu-render] Done: job={job_id} status={status_val} exit_code={exit_code} gpu_time={gpu_s}s remaining_today={rem_str}",
+        file=sys.stderr,
+        flush=True,
+    )
+    sys.exit(exit_code)
+
+
+def main():
+    p = argparse.ArgumentParser(
+        prog="gpu-render",
+        description="Run commands on an on-demand serverless NVIDIA L4 GPU (Blender 4.2 LTS CUDA/OptiX + PyTorch CUDA).",
+    )
+    p.add_argument("--quota", action="store_true", help="Show today's used & remaining GPU minutes")
+    p.add_argument("--list", action="store_true", help="List up to 25 most recent GPU jobs for your instance")
+    p.add_argument(
+        "--submit",
+        action="store_true",
+        help="Non-blocking: upload & queue job, print JSON with job_id to stdout, and exit 0 immediately",
+    )
+    p.add_argument(
+        "--status",
+        metavar="JOB_ID",
+        help="Non-blocking: fetch status JSON for an existing JOB_ID and exit 0",
+    )
+    p.add_argument(
+        "--cancel",
+        metavar="JOB_ID",
+        help="Cancel a queued or running JOB_ID (terminates its GPU container) and print status JSON",
+    )
+    p.add_argument(
+        "--wait",
+        metavar="JOB_ID",
+        help="Wait for an existing JOB_ID to finish, download output into --out, and exit with its exit code",
+    )
+    p.add_argument(
+        "--download",
+        metavar="JOB_ID",
+        help="Download & extract output for a finished JOB_ID into --out (exits 2 if still running)",
+    )
+    p.add_argument("--dir", help="Local directory to pack and upload as the remote job working directory")
+    p.add_argument("--cmd", help="Shell command to execute on the L4 GPU inside the unpacked directory")
+    p.add_argument("--out", default="./gpu_out", help="Local directory where remote --out-subdir files are extracted")
+    p.add_argument("--out-subdir", default="out", help="Subdirectory inside remote job dir to pack & return (default: out)")
+    p.add_argument("--timeout", type=int, default=900, help="Max seconds to wait for job completion (default: 900)")
+    args = p.parse_args()
+
+    base, token = _require_env()
+
+    if args.quota:
+        res = _req_json(f"{base}/quota", token)
+        print(json.dumps(res, indent=2))
+        return
+
+    if args.list:
+        res = _req_json(f"{base}/jobs", token, method="GET", timeout=60)
+        print(json.dumps(res, indent=2))
+        return
+
+    if args.status:
+        res = _req_json(f"{base}/jobs/{args.status}", token, method="GET", timeout=60)
+        print(json.dumps(res, indent=2))
+        return
+
+    if args.cancel:
+        res = _req_json(f"{base}/jobs/{args.cancel}/cancel", token, method="POST", data=b"", timeout=60)
+        print(json.dumps(res, indent=2))
+        return
+
+    if args.download:
+        st = _req_json(f"{base}/jobs/{args.download}", token, method="GET", timeout=60)
+        if st.get("status") not in ("completed", "failed", "cancelled"):
+            print(
+                json.dumps(
+                    {
+                        "error": "Job not finished yet",
+                        "job_id": args.download,
+                        "status": st.get("status"),
+                    }
+                ),
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        _finalize_job(base, token, args.download, st, args.out)
+        return
+
+    if args.wait:
+        st = _wait_for_job(base, token, args.wait, args.timeout)
+        _finalize_job(base, token, args.wait, st, args.out)
+        return
+
+    if not args.dir or not args.cmd:
+        p.error("--dir and --cmd are required (or pass --quota, --list, --status, --cancel, --wait, or --download)")
+
+    src_dir = Path(args.dir)
+    if not src_dir.is_dir():
+        print(json.dumps({"error": f"--dir is not an existing directory: {args.dir}"}), file=sys.stderr)
+        sys.exit(1)
+
+    tar_bytes = _pack_dir(src_dir)
+    ctype, body = _build_multipart(
+        {"cmd": args.cmd, "out_subdir": args.out_subdir},
+        "file",
+        "in.tar.gz",
+        tar_bytes,
+    )
+    print(
+        f"[gpu-render] Uploading {len(tar_bytes) / 1024:.1f} KiB from {src_dir} -> L4 GPU worker...",
+        file=sys.stderr,
+        flush=True,
+    )
+    submit = _req_json(f"{base}/jobs", token, method="POST", data=body, content_type=ctype, timeout=300)
+    job_id = submit["job_id"]
+    print(
+        f"[gpu-render] Job {job_id} queued (remaining quota today: {submit.get('remaining_minutes', '?')} min)",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    if args.submit:
+        print(json.dumps(submit, indent=2))
+        return
+
+    status_obj = _wait_for_job(base, token, job_id, args.timeout)
+    _finalize_job(base, token, job_id, status_obj, args.out)
+
+
+if __name__ == "__main__":
+    main()

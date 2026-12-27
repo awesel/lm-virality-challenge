@@ -1,0 +1,21 @@
+# Secrets & credentials
+.env
+.env.*
+!.env.example
+client_secret.json
+*tokens*.json
+channels.json
+
+# Local synced state & artifacts
+synced_state/
+synced_state_v2/
+downloads/
+elo_cache/
+v2/
+
+# Python / OS / IDE
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.DS_Store

@@ -1,0 +1,14 @@
+[project]
+name = "lm-virality-challenge"
+version = "2.0.0"
+description = "Autonomous 30-day YouTube virality benchmark for language model agents on Modal."
+requires-python = ">=3.11"
+dependencies = [
+    "modal>=1.0.0",
+]
+
+[project.optional-dependencies]
+gpu = [
+    "fastapi[standard]",
+    "python-multipart",
+]

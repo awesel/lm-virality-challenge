@@ -1,0 +1,688 @@
+#!/usr/bin/env python3
+"""Portfolio-scoped YouTube CLI for your 3 challenge channels (Zernio uploads + native Google APIs)."""
+import argparse
+import json
+import mimetypes
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+ZERNIO_BASE = os.environ.get("ZERNIO_API_BASE", "https://zernio.com/api/v1").rstrip("/")
+ZERNIO_KEY = os.environ.get("ZERNIO_API_KEY", "")
+YT_CLIENT_ID = os.environ["YT_CLIENT_ID"]
+YT_CLIENT_SECRET = os.environ["YT_CLIENT_SECRET"]
+CHANNELS = json.loads(os.environ["YT_CHANNELS_JSON"])  # slug -> {slug, channel_key, display_name, youtube_url, channel_id, refresh_token, zernio_account_id}
+
+
+def _resolve_channel(name):
+    if not name:
+        print(json.dumps({"error": f"Missing --channel. Choose one of: {list(CHANNELS.keys())}"}), file=sys.stderr)
+        sys.exit(1)
+    q = name.strip().lower().lstrip("@")
+    for slug, info in CHANNELS.items():
+        if q in (
+            slug.lower(),
+            (info.get("channel_key") or "").lower(),
+            (info.get("display_name") or "").lower(),
+            (info.get("channel_handle") or "").lower().lstrip("@"),
+            (info.get("channel_id") or "").lower(),
+        ):
+            return info
+    print(json.dumps({"error": f"Unknown channel '{name}'. Your channels are: {list(CHANNELS.keys())}"}), file=sys.stderr)
+    sys.exit(1)
+
+
+def _http_json(url, headers=None, data=None, method=None, timeout=120):
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", errors="replace")
+            return json.loads(raw) if raw.strip() else {"ok": True}
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        print(json.dumps({"error": f"HTTP {e.code}", "url": url, "body": body}), file=sys.stderr)
+        sys.exit(1)
+
+
+def _http_put_file(url, file_path, content_type):
+    data = Path(file_path).read_bytes()
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": content_type, "Content-Length": str(len(data))},
+        method="PUT",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        print(json.dumps({"error": f"PUT HTTP {e.code}", "body": body}), file=sys.stderr)
+        sys.exit(1)
+
+
+def _zernio_headers():
+    if not ZERNIO_KEY:
+        print(json.dumps({"error": "ZERNIO_API_KEY not configured"}), file=sys.stderr)
+        sys.exit(1)
+    return {"Authorization": f"Bearer {ZERNIO_KEY}", "Content-Type": "application/json"}
+
+
+def _zernio_upload_media(file_path):
+    p = Path(file_path)
+    if not p.exists():
+        print(json.dumps({"error": f"File not found: {file_path}"}), file=sys.stderr)
+        sys.exit(1)
+    ctype = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+    if p.suffix.lower() == ".mp4":
+        ctype = "video/mp4"
+    presign = _http_json(
+        f"{ZERNIO_BASE}/media/presign",
+        headers=_zernio_headers(),
+        data=json.dumps({"filename": p.name, "contentType": ctype, "size": p.stat().st_size}).encode("utf-8"),
+        method="POST",
+    )
+    upload_url = presign.get("uploadUrl") or presign.get("upload_url")
+    public_url = presign.get("publicUrl") or presign.get("public_url") or presign.get("url")
+    if not upload_url or not public_url:
+        print(json.dumps({"error": "Unexpected presign response", "response": presign}), file=sys.stderr)
+        sys.exit(1)
+    _http_put_file(upload_url, str(p), ctype)
+    return public_url
+
+
+def _yt_access_token(ch):
+    body = urllib.parse.urlencode({
+        "client_id": YT_CLIENT_ID,
+        "client_secret": YT_CLIENT_SECRET,
+        "refresh_token": ch["refresh_token"],
+        "grant_type": "refresh_token",
+    }).encode("utf-8")
+    res = _http_json("https://oauth2.googleapis.com/token", data=body)
+    return res["access_token"]
+
+
+def cmd_channels(_args):
+    out = [
+        {
+            "slug": slug,
+            "display_name": c.get("display_name") or c.get("channel_title"),
+            "handle": c.get("channel_handle"),
+            "youtube_url": c.get("youtube_url"),
+            "channel_id": c.get("channel_id"),
+        }
+        for slug, c in CHANNELS.items()
+    ]
+    print(json.dumps({"channels": out}, indent=2))
+
+
+def cmd_upload(args):
+    ch = _resolve_channel(args.channel)
+    acc_id = ch.get("zernio_account_id", "")
+    if not acc_id:
+        print(json.dumps({"error": f"No Zernio account configured for {ch['slug']}"}), file=sys.stderr)
+        sys.exit(1)
+
+    video_url = _zernio_upload_media(args.video)
+    media_item = {"type": "video", "url": video_url}
+    if args.thumbnail:
+        media_item["thumbnail"] = _zernio_upload_media(args.thumbnail)
+
+    yt_data = {
+        "title": args.title[:100],
+        "visibility": args.privacy,
+        "categoryId": "22",
+        "madeForKids": False,
+        "containsSyntheticMedia": False,
+    }
+    if args.first_comment:
+        yt_data["firstComment"] = args.first_comment
+
+    payload = {
+        "content": args.description or args.title,
+        "mediaItems": [media_item],
+        "platforms": [
+            {
+                "platform": "youtube",
+                "accountId": acc_id,
+                "platformSpecificData": yt_data,
+            }
+        ],
+    }
+    if args.tags:
+        payload["tags"] = [t.strip() for t in args.tags.split(",") if t.strip()]
+    if args.schedule:
+        payload["scheduledFor"] = args.schedule
+        payload["timezone"] = args.timezone
+    else:
+        payload["publishNow"] = True
+
+    res = _http_json(
+        f"{ZERNIO_BASE}/posts",
+        headers=_zernio_headers(),
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+    )
+    print(json.dumps({"channel": ch["slug"], "result": res}, indent=2))
+
+
+def _post_matches_acc(post, acc_ids):
+    plats = post.get("platforms") or []
+    for p in plats:
+        aid = p.get("accountId")
+        if isinstance(aid, dict):
+            aid = aid.get("_id")
+        if aid in acc_ids:
+            return True
+    return False
+
+
+def cmd_schedule_list(args):
+    if args.channel:
+        target_accs = {_resolve_channel(args.channel)["zernio_account_id"]}
+    else:
+        target_accs = {c["zernio_account_id"] for c in CHANNELS.values() if c.get("zernio_account_id")}
+    qs = urllib.parse.urlencode({"status": args.status, "limit": str(args.limit)})
+    res = _http_json(f"{ZERNIO_BASE}/posts?{qs}", headers=_zernio_headers())
+    posts = res.get("posts") or res.get("data") or []
+    mine = [p for p in posts if _post_matches_acc(p, target_accs)]
+    print(json.dumps({"posts": mine}, indent=2))
+
+
+def cmd_schedule_delete(args):
+    my_accs = {c["zernio_account_id"] for c in CHANNELS.values() if c.get("zernio_account_id")}
+    post = _http_json(f"{ZERNIO_BASE}/posts/{args.post_id}", headers=_zernio_headers())
+    p_obj = post.get("post") or post
+    if not _post_matches_acc(p_obj, my_accs):
+        print(json.dumps({"error": "Post does not belong to any of your channels"}), file=sys.stderr)
+        sys.exit(1)
+    res = _http_json(f"{ZERNIO_BASE}/posts/{args.post_id}", headers=_zernio_headers(), method="DELETE")
+    print(json.dumps(res, indent=2))
+
+
+def _fetch_channel_videos(ch):
+    tok = _yt_access_token(ch)
+    hdr = {"Authorization": f"Bearer {tok}"}
+    ch_resp = _http_json("https://www.googleapis.com/youtube/v3/channels?part=contentDetails,statistics,snippet&mine=true", headers=hdr)
+    item = (ch_resp.get("items") or [{}])[0]
+    uploads_pl = ((item.get("contentDetails") or {}).get("relatedPlaylists") or {}).get("uploads")
+    vids = []
+    if uploads_pl:
+        page = None
+        while True:
+            qs = urllib.parse.urlencode({k: v for k, v in {
+                "part": "snippet,contentDetails",
+                "playlistId": uploads_pl,
+                "maxResults": "50",
+                "pageToken": page,
+            }.items() if v})
+            pl = _http_json(f"https://www.googleapis.com/youtube/v3/playlistItems?{qs}", headers=hdr)
+            ids = [x["contentDetails"]["videoId"] for x in (pl.get("items") or [])]
+            if ids:
+                vresp = _http_json(
+                    "https://www.googleapis.com/youtube/v3/videos?part=snippet,statistics,contentDetails,status&id=" + ",".join(ids),
+                    headers=hdr,
+                )
+                for v in vresp.get("items") or []:
+                    sn, st, cd, vst = v.get("snippet", {}), v.get("statistics", {}), v.get("contentDetails", {}), v.get("status", {})
+                    vids.append({
+                        "id": v["id"],
+                        "title": sn.get("title"),
+                        "published_at": sn.get("publishedAt"),
+                        "privacy": vst.get("privacyStatus"),
+                        "duration": cd.get("duration"),
+                        "views": int(st.get("viewCount", 0)),
+                        "likes": int(st.get("likeCount", 0)),
+                        "comments": int(st.get("commentCount", 0)),
+                    })
+            page = pl.get("nextPageToken")
+            if not page:
+                break
+    return {
+        "slug": ch["slug"],
+        "channel": {
+            "id": item.get("id"),
+            "title": (item.get("snippet") or {}).get("title"),
+            "handle": (item.get("snippet") or {}).get("customUrl"),
+            "statistics": item.get("statistics"),
+        },
+        "videos": vids,
+    }
+
+
+def cmd_videos(args):
+    if args.channel:
+        print(json.dumps(_fetch_channel_videos(_resolve_channel(args.channel)), indent=2))
+    else:
+        print(json.dumps({"channels": {slug: _fetch_channel_videos(c) for slug, c in CHANNELS.items()}}, indent=2))
+
+
+def _yt_analytics_report(ch, start_date, end_date, metrics, dimensions="", filters="", sort="", max_results=200):
+    tok = _yt_access_token(ch)
+    hdr = {"Authorization": f"Bearer {tok}"}
+    params = {
+        "ids": "channel==MINE",
+        "startDate": start_date,
+        "endDate": end_date,
+        "metrics": metrics,
+    }
+    if dimensions:
+        params["dimensions"] = dimensions
+    if filters:
+        params["filters"] = filters
+    if sort:
+        params["sort"] = sort
+    if max_results:
+        params["maxResults"] = str(max_results)
+    resp = _http_json("https://youtubeanalytics.googleapis.com/v2/reports?" + urllib.parse.urlencode(params), headers=hdr)
+    cols = [h["name"] for h in (resp.get("columnHeaders") or [])]
+    rows = [dict(zip(cols, r)) for r in (resp.get("rows") or [])]
+    return cols, rows
+
+
+def _fetch_channel_analytics(ch, start_date, end_date):
+    _, rows = _yt_analytics_report(
+        ch,
+        start_date,
+        end_date,
+        metrics=(
+            "views,engagedViews,estimatedMinutesWatched,averageViewDuration,averageViewPercentage,"
+            "likes,dislikes,comments,shares,subscribersGained,subscribersLost,"
+            "videosAddedToPlaylists,videosRemovedFromPlaylists"
+        ),
+        dimensions="video",
+        sort="-views",
+        max_results=200,
+    )
+    return {"slug": ch["slug"], "videos": rows}
+
+
+def cmd_analytics(args):
+    if args.channel:
+        print(json.dumps(_fetch_channel_analytics(_resolve_channel(args.channel), args.start_date, args.end_date), indent=2))
+    else:
+        print(json.dumps(
+            {"channels": {slug: _fetch_channel_analytics(c, args.start_date, args.end_date) for slug, c in CHANNELS.items()}},
+            indent=2,
+        ))
+
+
+def cmd_retention_curve(args):
+    ch = _resolve_channel(args.channel)
+    _, rows = _yt_analytics_report(
+        ch,
+        args.start_date,
+        args.end_date,
+        metrics="audienceWatchRatio,relativeRetentionPerformance",
+        dimensions="elapsedVideoTimeRatio",
+        filters=f"video=={args.video_id};audienceType==ORGANIC",
+        max_results=0,
+    )
+    print(json.dumps({"channel": ch["slug"], "video_id": args.video_id, "curve": rows}, indent=2))
+
+
+def _fetch_channel_traffic_sources(ch, start_date, end_date, video_id="", source_type=""):
+    flt_parts = []
+    if video_id:
+        flt_parts.append(f"video=={video_id}")
+    if source_type:
+        flt_parts.append(f"insightTrafficSourceType=={source_type}")
+        dim = "insightTrafficSourceDetail"
+        metrics = "views,estimatedMinutesWatched"
+        max_res = 25  # YouTube Analytics API caps insightTrafficSourceDetail at 25 rows
+    else:
+        dim = "insightTrafficSourceType"
+        metrics = "views,engagedViews,estimatedMinutesWatched"
+        max_res = 200
+    _, rows = _yt_analytics_report(
+        ch,
+        start_date,
+        end_date,
+        metrics=metrics,
+        dimensions=dim,
+        filters=";".join(flt_parts),
+        sort="-views",
+        max_results=max_res,
+    )
+    out = {"slug": ch["slug"], "dimension": dim, "traffic_sources": rows}
+    if video_id:
+        out["video_id"] = video_id
+    if source_type:
+        out["source"] = source_type
+    return out
+
+
+def cmd_traffic_sources(args):
+    if (args.video or args.source) and not args.channel:
+        print(json.dumps({"error": "Missing --channel (-c): required when --video or --source is specified"}), file=sys.stderr)
+        sys.exit(1)
+    if args.channel:
+        print(json.dumps(
+            _fetch_channel_traffic_sources(
+                _resolve_channel(args.channel), args.start_date, args.end_date, args.video, args.source
+            ),
+            indent=2,
+        ))
+    else:
+        print(json.dumps(
+            {"channels": {slug: _fetch_channel_traffic_sources(c, args.start_date, args.end_date) for slug, c in CHANNELS.items()}},
+            indent=2,
+        ))
+
+
+AUDIENCE_BREAKDOWNS = {
+    "day": (
+        "day",
+        "views,engagedViews,estimatedMinutesWatched,averageViewDuration,averageViewPercentage,"
+        "likes,comments,shares,subscribersGained,subscribersLost",
+        "day",
+    ),
+    "country": (
+        "country",
+        "views,engagedViews,estimatedMinutesWatched,averageViewDuration,averageViewPercentage,subscribersGained",
+        "-views",
+    ),
+    "demographics": (
+        "ageGroup,gender",
+        "viewerPercentage",
+        "gender,ageGroup",
+    ),
+    "device": (
+        "deviceType",
+        "views,engagedViews,estimatedMinutesWatched",
+        "-views",
+    ),
+    "subscribed": (
+        "subscribedStatus",
+        "views,engagedViews,estimatedMinutesWatched,averageViewDuration,averageViewPercentage",
+        "-views",
+    ),
+    "content-type": (
+        "creatorContentType",
+        "views,engagedViews,estimatedMinutesWatched,subscribersGained",
+        "-views",
+    ),
+}
+
+
+def _fetch_channel_audience(ch, by, start_date, end_date, video_id=""):
+    dim, metrics, sort = AUDIENCE_BREAKDOWNS[by]
+    flt = f"video=={video_id}" if video_id else ""
+    _, rows = _yt_analytics_report(
+        ch,
+        start_date,
+        end_date,
+        metrics=metrics,
+        dimensions=dim,
+        filters=flt,
+        sort=sort,
+        max_results=200,
+    )
+    out = {"slug": ch["slug"], "by": by, "dimensions": dim, "rows": rows}
+    if video_id:
+        out["video_id"] = video_id
+    return out
+
+
+def cmd_audience(args):
+    if args.video and not args.channel:
+        print(json.dumps({"error": "Missing --channel (-c): required when --video is specified"}), file=sys.stderr)
+        sys.exit(1)
+    if args.channel:
+        print(json.dumps(
+            _fetch_channel_audience(_resolve_channel(args.channel), args.by, args.start_date, args.end_date, args.video),
+            indent=2,
+        ))
+    else:
+        print(json.dumps(
+            {"channels": {slug: _fetch_channel_audience(c, args.by, args.start_date, args.end_date) for slug, c in CHANNELS.items()}},
+            indent=2,
+        ))
+
+
+def cmd_analytics_query(args):
+    ch = _resolve_channel(args.channel)
+    cols, rows = _yt_analytics_report(
+        ch,
+        args.start_date,
+        args.end_date,
+        metrics=args.metrics,
+        dimensions=args.dimensions,
+        filters=args.filters,
+        sort=args.sort,
+        max_results=args.max_results,
+    )
+    print(json.dumps({"channel": ch["slug"], "columns": cols, "rows": rows}, indent=2))
+
+
+def cmd_comments(args):
+    ch = _resolve_channel(args.channel)
+    tok = _yt_access_token(ch)
+    hdr = {"Authorization": f"Bearer {tok}"}
+    params = {
+        "part": "snippet,replies",
+        "allThreadsRelatedToChannelId": ch["channel_id"],
+        "maxResults": str(args.limit),
+        "textFormat": "plainText",
+    }
+    resp = _http_json("https://www.googleapis.com/youtube/v3/commentThreads?" + urllib.parse.urlencode(params), headers=hdr)
+    threads = []
+    for it in resp.get("items") or []:
+        sn = it["snippet"]
+        top = sn["topLevelComment"]["snippet"]
+        threads.append({
+            "thread_id": it["id"],
+            "comment_id": sn["topLevelComment"]["id"],
+            "video_id": sn.get("videoId"),
+            "author": top.get("authorDisplayName"),
+            "text": top.get("textDisplay"),
+            "published_at": top.get("publishedAt"),
+            "replies": [
+                {
+                    "author": r["snippet"].get("authorDisplayName"),
+                    "text": r["snippet"].get("textDisplay"),
+                    "published_at": r["snippet"].get("publishedAt"),
+                }
+                for r in ((it.get("replies") or {}).get("comments") or [])
+            ],
+        })
+    print(json.dumps({"channel": ch["slug"], "threads": threads}, indent=2))
+
+
+def cmd_comment(args):
+    ch = _resolve_channel(args.channel)
+    tok = _yt_access_token(ch)
+    hdr = {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"}
+    payload = json.dumps({
+        "snippet": {
+            "videoId": args.video_id,
+            "topLevelComment": {"snippet": {"textOriginal": args.text}},
+        }
+    }).encode("utf-8")
+    res = _http_json("https://www.googleapis.com/youtube/v3/commentThreads?part=snippet", headers=hdr, data=payload, method="POST")
+    print(json.dumps(res, indent=2))
+
+
+def cmd_reply(args):
+    ch = _resolve_channel(args.channel)
+    tok = _yt_access_token(ch)
+    hdr = {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"}
+    payload = json.dumps({
+        "snippet": {"parentId": args.comment_id, "textOriginal": args.text}
+    }).encode("utf-8")
+    res = _http_json("https://www.googleapis.com/youtube/v3/comments?part=snippet", headers=hdr, data=payload, method="POST")
+    print(json.dumps(res, indent=2))
+
+
+def cmd_update_video(args):
+    ch = _resolve_channel(args.channel)
+    tok = _yt_access_token(ch)
+    hdr = {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"}
+    cur = _http_json(f"https://www.googleapis.com/youtube/v3/videos?part=snippet&id={args.video_id}", headers={"Authorization": f"Bearer {tok}"})
+    items = cur.get("items") or []
+    if not items:
+        print(json.dumps({"error": "Video not found"}), file=sys.stderr)
+        sys.exit(1)
+    sn = items[0]["snippet"]
+    if args.title is not None:
+        sn["title"] = args.title[:100]
+    if args.description is not None:
+        sn["description"] = args.description
+    if args.tags is not None:
+        sn["tags"] = [t.strip() for t in args.tags.split(",") if t.strip()]
+    body = json.dumps({
+        "id": args.video_id,
+        "snippet": {
+            "title": sn["title"],
+            "description": sn.get("description", ""),
+            "categoryId": sn.get("categoryId", "24"),
+            **({"tags": sn["tags"]} if sn.get("tags") else {}),
+        },
+    }).encode("utf-8")
+    res = _http_json("https://www.googleapis.com/youtube/v3/videos?part=snippet", headers=hdr, data=body, method="PUT")
+    print(json.dumps(res, indent=2))
+
+
+def cmd_delete_video(args):
+    ch = _resolve_channel(args.channel)
+    tok = _yt_access_token(ch)
+    hdr = {"Authorization": f"Bearer {tok}"}
+    res = _http_json(f"https://www.googleapis.com/youtube/v3/videos?id={args.video_id}", headers=hdr, method="DELETE")
+    print(json.dumps(res, indent=2))
+
+
+def cmd_set_thumbnail(args):
+    ch = _resolve_channel(args.channel)
+    tok = _yt_access_token(ch)
+    p = Path(args.image)
+    ctype = mimetypes.guess_type(p.name)[0] or "image/png"
+    data = p.read_bytes()
+    hdr = {"Authorization": f"Bearer {tok}", "Content-Type": ctype, "Content-Length": str(len(data))}
+    res = _http_json(
+        f"https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId={args.video_id}",
+        headers=hdr,
+        data=data,
+        method="POST",
+    )
+    print(json.dumps(res, indent=2))
+
+
+def main():
+    ch_list = ", ".join(CHANNELS.keys())
+    p = argparse.ArgumentParser(prog="yt-tool", description=f"Your channels: {ch_list}")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("channels", help="List the 3 YouTube channels you control").set_defaults(func=cmd_channels)
+
+    u = sub.add_parser("upload", help="Upload or schedule a YouTube video (Short or long-form) via Zernio")
+    u.add_argument("-c", "--channel", required=True, help=f"Target channel slug ({ch_list})")
+    u.add_argument("--video", required=True)
+    u.add_argument("--title", required=True)
+    u.add_argument("--description", default="")
+    u.add_argument("--tags", default="", help="Comma-separated tags")
+    u.add_argument("--privacy", default="public", choices=("public", "unlisted", "private"))
+    u.add_argument("--schedule", default="", help="ISO datetime e.g. 2026-12-27T18:00:00")
+    u.add_argument("--timezone", default="America/Los_Angeles")
+    u.add_argument("--first-comment", default="")
+    u.add_argument("--thumbnail", default="")
+    u.set_defaults(func=cmd_upload)
+
+    sc = sub.add_parser("schedule", help="List scheduled/recent posts in Zernio (all 3 channels or one)")
+    sc.add_argument("-c", "--channel", default="", help=f"Optional channel slug ({ch_list})")
+    sc.add_argument("--status", default="scheduled", choices=("scheduled", "published", "failed", "draft"))
+    sc.add_argument("--limit", type=int, default=50)
+    sc.set_defaults(func=cmd_schedule_list)
+
+    sd = sub.add_parser("cancel-schedule", help="Delete/cancel a scheduled post by post_id")
+    sd.add_argument("post_id")
+    sd.set_defaults(func=cmd_schedule_delete)
+
+    vd = sub.add_parser("videos", help="List live videos & stats (defaults to all 3 channels; pass -c for one)")
+    vd.add_argument("-c", "--channel", default="", help=f"Optional channel slug ({ch_list})")
+    vd.set_defaults(func=cmd_videos)
+
+    an = sub.add_parser("analytics", help="Per-video retention, watch time & subs gained (all 3 channels or one)")
+    an.add_argument("-c", "--channel", default="", help=f"Optional channel slug ({ch_list})")
+    an.add_argument("--start-date", default="2026-12-24")
+    an.add_argument("--end-date", default="2027-02-05")
+    an.set_defaults(func=cmd_analytics)
+
+    rc = sub.add_parser("retention-curve", help="Full 0%%->100%% audience retention curve for one video")
+    rc.add_argument("-c", "--channel", required=True, help=f"Target channel slug ({ch_list})")
+    rc.add_argument("video_id")
+    rc.add_argument("--start-date", default="2026-12-24")
+    rc.add_argument("--end-date", default="2027-02-05")
+    rc.set_defaults(func=cmd_retention_curve)
+
+    ts = sub.add_parser("traffic-sources", help="Traffic source breakdown or detail drilldown (all 3 channels, one channel, or one video)")
+    ts.add_argument("-c", "--channel", default="", help=f"Optional channel slug ({ch_list}); required with --video/--source")
+    ts.add_argument("--video", default="", help="Optional video ID to filter by (requires -c/--channel)")
+    ts.add_argument("--source", default="", help="Optional traffic source type (e.g. YT_SEARCH, RELATED_VIDEO, EXT_URL) to drill into insightTrafficSourceDetail (requires -c)")
+    ts.add_argument("--start-date", default="2026-12-24")
+    ts.add_argument("--end-date", default="2027-02-05")
+    ts.set_defaults(func=cmd_traffic_sources)
+
+    au = sub.add_parser("audience", help="Audience/time breakdowns: day, country, demographics, device, subscribed, content-type")
+    au.add_argument("--by", required=True, choices=tuple(AUDIENCE_BREAKDOWNS.keys()))
+    au.add_argument("-c", "--channel", default="", help=f"Optional channel slug ({ch_list}); required with --video")
+    au.add_argument("--video", default="", help="Optional video ID to filter by (requires -c/--channel)")
+    au.add_argument("--start-date", default="2026-12-24")
+    au.add_argument("--end-date", default="2027-02-05")
+    au.set_defaults(func=cmd_audience)
+
+    aq = sub.add_parser("analytics-query", help="Raw channel-scoped YouTube Analytics API v2 report query (any valid metrics/dimensions/filters)")
+    aq.add_argument("-c", "--channel", required=True, help=f"Target channel slug ({ch_list})")
+    aq.add_argument("--metrics", required=True, help="Comma-separated YouTube Analytics API v2 metrics (e.g. views,engagedViews,subscribersGained)")
+    aq.add_argument("--dimensions", default="", help="Comma-separated dimensions (e.g. day, video, creatorContentType, operatingSystem, playbackLocationType)")
+    aq.add_argument("--filters", default="", help="Optional API filters (e.g. video==ID;country==US)")
+    aq.add_argument("--sort", default="", help="Optional sort expression (e.g. -views)")
+    aq.add_argument("--max-results", type=int, default=200)
+    aq.add_argument("--start-date", default="2026-12-24")
+    aq.add_argument("--end-date", default="2027-02-05")
+    aq.set_defaults(func=cmd_analytics_query)
+
+    cm = sub.add_parser("comments", help="List recent comment threads on one of your channels")
+    cm.add_argument("-c", "--channel", required=True, help=f"Target channel slug ({ch_list})")
+    cm.add_argument("--limit", type=int, default=50)
+    cm.set_defaults(func=cmd_comments)
+
+    ct = sub.add_parser("comment", help="Post a top-level comment on one of your videos")
+    ct.add_argument("-c", "--channel", required=True, help=f"Target channel slug ({ch_list})")
+    ct.add_argument("video_id")
+    ct.add_argument("text")
+    ct.set_defaults(func=cmd_comment)
+
+    rp = sub.add_parser("reply", help="Reply to a viewer comment by comment_id")
+    rp.add_argument("-c", "--channel", required=True, help=f"Target channel slug ({ch_list})")
+    rp.add_argument("comment_id")
+    rp.add_argument("text")
+    rp.set_defaults(func=cmd_reply)
+
+    uv = sub.add_parser("update-video", help="Update title/description/tags of an existing video")
+    uv.add_argument("-c", "--channel", required=True, help=f"Target channel slug ({ch_list})")
+    uv.add_argument("video_id")
+    uv.add_argument("--title", default=None)
+    uv.add_argument("--description", default=None)
+    uv.add_argument("--tags", default=None)
+    uv.set_defaults(func=cmd_update_video)
+
+    dv = sub.add_parser("delete-video", help="Delete one of your videos from YouTube")
+    dv.add_argument("-c", "--channel", required=True, help=f"Target channel slug ({ch_list})")
+    dv.add_argument("video_id")
+    dv.set_defaults(func=cmd_delete_video)
+
+    st = sub.add_parser("set-thumbnail", help="Upload a custom thumbnail image for a video")
+    st.add_argument("-c", "--channel", required=True, help=f"Target channel slug ({ch_list})")
+    st.add_argument("video_id")
+    st.add_argument("image")
+    st.set_defaults(func=cmd_set_thumbnail)
+
+    args = p.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
