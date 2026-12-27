@@ -180,7 +180,9 @@ def parse_turn(inst: str, turn_num: int) -> Dict[str, Any]:
 
         if t == "user":
             msg = d.get("message") or {}
-            for c in msg.get("content") or []:
+            content_items = msg.get("content") or []
+            has_tool_result = any(isinstance(x, dict) and x.get("type") == "tool_result" for x in content_items)
+            for c in content_items:
                 if not isinstance(c, dict):
                     continue
                 ct = c.get("type")
@@ -194,8 +196,14 @@ def parse_turn(inst: str, turn_num: int) -> Dict[str, Any]:
                         }
                     )
                 elif ct == "text" and (c.get("text") or "").strip():
-                    events.append({"kind": "prompt", "text": c["text"]})
-                    has_prompt_event = True
+                    txt = c["text"].strip()
+                    if (has_tool_result or txt.startswith("[Image:")) and events and events[-1].get("kind") == "tool_result":
+                        events[-1]["body"] = (events[-1].get("body") or "") + "\n" + txt
+                    elif txt.startswith("[Image:"):
+                        events.append({"kind": "tool_result", "tool": "Read", "is_error": False, "body": txt})
+                    else:
+                        events.append({"kind": "prompt", "text": c["text"]})
+                        has_prompt_event = True
             continue
 
         if t == "result":

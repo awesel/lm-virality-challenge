@@ -39,7 +39,7 @@ PT_TZ = ZoneInfo("America/Los_Angeles")
 LAUNCH_PT = datetime(2026, 12, 24, 12, 35, tzinfo=PT_TZ)
 
 def _load_model_channels(instance_key: str, fallback: List[Dict[str, str]]) -> List[Dict[str, str]]:
-    p = ROOT_DIR / "channels.json"
+    p = REGISTRY_PATH
     if p.is_file():
         try:
             raw = json.loads(p.read_text(encoding="utf-8"))
