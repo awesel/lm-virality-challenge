@@ -67,11 +67,23 @@ def run_instance_turn(instance_key: str, turn: int, force: bool = False) -> Dict
     volumes={"/state": state_vol},
     timeout=60,
 )
-@modal.fastapi_endpoint(method="GET")
-def public_metrics() -> Dict[str, Any]:
+@modal.asgi_app()
+def public_metrics():
     """Read-only anonymized hourly metrics feed for live charts."""
-    state_vol.reload()
-    return build_anonymized_public_metrics()
+    from fastapi import FastAPI
+    from fastapi.responses import JSONResponse
+
+    api = FastAPI()
+
+    @api.get("/")
+    def get_metrics():
+        state_vol.reload()
+        return JSONResponse(
+            content=build_anonymized_public_metrics(),
+            headers={"Cache-Control": "public, max-age=1800"},
+        )
+
+    return api
 
 
 @app.function(
