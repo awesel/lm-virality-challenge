@@ -200,11 +200,12 @@ def estimate_api_equiv_usd(
             + max(0, output_tokens) * 75.0
         ) / 1_000_000.0
     else:
+        # GPT-6.3-Astra standard API pricing (<=272k context): $8/M input, $0.40/M cached, $40/M output
         uncached_in = max(0, input_tokens - cached_tokens)
         usd = (
-            uncached_in * 2.5
-            + max(0, cached_tokens) * 0.25
-            + max(0, output_tokens) * 15.0
+            uncached_in * 8.0
+            + max(0, cached_tokens) * 0.40
+            + max(0, output_tokens) * 40.0
         ) / 1_000_000.0
     return round(usd, 4), "token_estimate"
 

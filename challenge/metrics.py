@@ -253,8 +253,8 @@ def fetch_live_subscription_health(now_utc: datetime) -> Dict[str, Dict[str, Any
 def _parse_claude_turn_tokens(stdout_path: Path) -> Optional[tuple[int, int]]:
     """Sum input and output tokens across all Claude Code `result` events in a turn log.
 
-    Turns with a follow-up nudge (e.g. schedule-next reminder) emit multiple `result`
-    events; summing them avoids dropping the main session's tokens.
+    Turns where Claude Code resumes on a background-task completion emit multiple
+    `result` events; summing them avoids dropping the earlier portion's tokens.
     """
     if not stdout_path.is_file():
         return None
@@ -318,13 +318,12 @@ def _count_turn_tool_calls(inst_key: str, stdout_path: Path) -> int:
                         continue
                     if ev.get("type") == "item.completed":
                         item = ev.get("item")
-                        if isinstance(item, dict) and item.get("type") in (
-                            "command_execution",
-                            "mcp_tool_call",
-                            "tool_call",
-                            "file_change",
-                        ):
-                            count += 1
+                        if isinstance(item, dict):
+                            itype = item.get("type")
+                            if itype in ("command_execution", "mcp_tool_call", "file_change"):
+                                count += 1
+                            elif itype == "tool_call" and item.get("tool") not in ("exec", "wait"):
+                                count += 1
     except OSError:
         return 0
     return count

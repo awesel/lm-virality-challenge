@@ -211,9 +211,35 @@ def execute_instance_turn(
 
         want_resume = turn > 0
         if inst.key == "claude":
-            chk = sb.exec("bash", "-lc", "ls /workspace/.home/.claude/projects/*/*.jsonl 2>/dev/null | head -n 1")
-            resuming = want_resume and bool(chk.stdout.read().strip())
-            resume_flag = "--continue " if resuming else ""
+            # Resolve latest Claude session across ALL project dirs so a mount/symlink path change
+            # (e.g. /workspace -> /__modal/volumes/vo-...) can never silently reset conversation history.
+            prep_py = (
+                "import os, re, shutil\n"
+                "from pathlib import Path\n"
+                "proj_root = Path('/workspace/.home/.claude/projects')\n"
+                "real_ws = os.path.realpath('/workspace')\n"
+                "cur_slug = re.sub(r'[^A-Za-z0-9]', '-', real_ws)\n"
+                "cur_dir = proj_root / cur_slug\n"
+                "cur_dir.mkdir(parents=True, exist_ok=True)\n"
+                "candidates = sorted(proj_root.glob('*/*.jsonl'), key=lambda p: p.stat().st_mtime, reverse=True)\n"
+                "if candidates:\n"
+                "    latest = candidates[0]\n"
+                "    if latest.parent != cur_dir:\n"
+                "        shutil.copy2(latest, cur_dir / latest.name)\n"
+                "        src_mem = latest.parent / 'memory'\n"
+                "        dst_mem = cur_dir / 'memory'\n"
+                "        if src_mem.is_dir():\n"
+                "            dst_mem.mkdir(parents=True, exist_ok=True)\n"
+                "            for mf in src_mem.iterdir():\n"
+                "                if mf.is_file() and not (dst_mem / mf.name).exists():\n"
+                "                    shutil.copy2(mf, dst_mem / mf.name)\n"
+                "    print(latest.stem)\n"
+            )
+            chk = sb.exec("python3", "-c", prep_py)
+            latest_sid = chk.stdout.read().strip()
+            sb.exec("chown", "-R", "agent:agent", "/tmp/agent_home/.claude").wait()
+            resuming = want_resume and bool(latest_sid)
+            resume_flag = f"--resume {latest_sid} " if resuming else ""
             runner_script = (
                 "#!/usr/bin/env bash\n"
                 "export HOME=/workspace/.home\n"
