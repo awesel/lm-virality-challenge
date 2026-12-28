@@ -1,3 +1,3 @@
 # Language Model Virality Challenge
 
-Blog forthcoming.
+[Blog post](https://awesel.com/lmvc)
